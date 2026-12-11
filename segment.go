@@ -50,6 +50,7 @@ type segment struct {
 	totalExpired  int64      // used for debug
 	overwrites    int64      // used for debug
 	touched       int64      // used for debug
+	mutGen        uint64     // incremented on every structural mutation (set/del/expire/touch/clear), used by prefix snapshots as a stability fence
 	vacuumLen     int64      // up to vacuumLen, new data can be written without overwriting old data.
 	slotLens      [256]int32 // The actual length for every slot.
 	slotCap       int32      // max number of entry pointers a slot can hold.
@@ -104,6 +105,7 @@ func (seg *segment) set(key, value []byte, hashVal uint64, expireSeconds int) (e
 			seg.rb.WriteAt(hdrBuf[:], matchedPtr.offset)
 			seg.rb.WriteAt(value, matchedPtr.offset+ENTRY_HDR_SIZE+int64(hdr.keyLen))
 			atomic.AddInt64(&seg.overwrites, 1)
+			seg.bumpMutGen()
 			return
 		}
 		// avoid unnecessary memory copy.
@@ -147,7 +149,15 @@ func (seg *segment) set(key, value []byte, hashVal uint64, expireSeconds int) (e
 	atomic.AddInt64(&seg.totalTime, int64(now))
 	atomic.AddInt64(&seg.totalCount, 1)
 	seg.vacuumLen -= entryLen
+	seg.bumpMutGen()
 	return
+}
+
+// bumpMutGen advances the structural mutation generation counter.
+// It must be called while the segment lock is held, after any mutation
+// that can change the set of live entries or their stored values/expiry.
+func (seg *segment) bumpMutGen() {
+	atomic.AddUint64(&seg.mutGen, 1)
 }
 
 func (seg *segment) touch(key []byte, hashVal uint64, expireSeconds int) (err error) {
@@ -190,6 +200,7 @@ func (seg *segment) touch(key []byte, hashVal uint64, expireSeconds int) (err er
 	atomic.AddInt64(&seg.totalTime, int64(hdr.accessTime)-int64(originAccessTime))
 	seg.rb.WriteAt(hdrBuf[:], matchedPtr.offset)
 	atomic.AddInt64(&seg.touched, 1)
+	seg.bumpMutGen()
 	return
 }
 
@@ -398,6 +409,7 @@ func (seg *segment) delEntryPtr(slotId uint8, slot []entryPtr, idx int) {
 	copy(slot[idx:], slot[idx+1:])
 	seg.slotLens[slotId]--
 	atomic.AddInt64(&seg.entryCount, -1)
+	seg.bumpMutGen()
 }
 
 func entryPtrIdx(slot []entryPtr, hash16 uint16) (idx int) {
@@ -472,6 +484,7 @@ func (seg *segment) clear() {
 	atomic.StoreInt64(&seg.totalEvacuate, 0)
 	atomic.StoreInt64(&seg.totalExpired, 0)
 	atomic.StoreInt64(&seg.overwrites, 0)
+	atomic.AddUint64(&seg.mutGen, 1)
 }
 
 func (seg *segment) getSlot(slotId uint8) []entryPtr {

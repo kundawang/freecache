@@ -828,7 +828,13 @@ func TestInt64Key(t *testing.T) {
 }
 
 func TestIterator(t *testing.T) {
-	cache := NewCache(1024)
+	// Use a controlled clock so expiration is deterministic and immune to
+	// wall-clock scheduling jitter (a 1s TTL otherwise lives for (X-1, X]
+	// seconds, making a fixed real-time sleep unreliable under load).
+	var now uint32 = 100000
+	timer := new(mockTimer)
+	timer.SetNowCallback(func() uint32 { return now })
+	cache := NewCacheCustomTimer(1024, timer)
 	count := 10000
 	for i := 0; i < count; i++ {
 		err := cache.Set([]byte(fmt.Sprintf("%d", i)), []byte(fmt.Sprintf("val%d", i)), 0)
@@ -838,7 +844,7 @@ func TestIterator(t *testing.T) {
 	}
 	// Set some value that expires to make sure expired entry is not returned.
 	cache.Set([]byte("abc"), []byte("def"), 1)
-	time.Sleep(2 * time.Second)
+	now = 100002 // strictly past expireAt (100000 + 1)
 	it := cache.NewIterator()
 	for i := 0; i < count; i++ {
 		entry := it.Next()

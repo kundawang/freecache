@@ -18,6 +18,46 @@ without increased latency and degraded throughput.
 * Strictly limited memory usage
 * Come with a toy server that supports a few basic Redis commands with pipeline
 * Iterator support
+* Bounded, resumable prefix snapshots with stable, conflict-detected semantics
+
+## Prefix snapshots
+
+`NewPrefixSnapshot` exports every live entry whose key starts with a prefix as
+a stable, bounded and resumable stream.
+
+* **Stable.** A per-segment mutation-generation fence is captured at start. If
+  any segment is written to, overwritten, touched, expired or evicted during
+  the export, `Next` returns `ErrSnapshotConflict` instead of mixing
+  export-time changes into the result.
+* **Bounded.** Only one entry is materialized at a time into reusable buffers;
+  peak extra memory is independent of the number of exported keys, and each
+  segment lock is held for at most one entry.
+* **Resumable.** `Checkpoint` returns an opaque, serializable position
+  (`MarshalBinary`/`UnmarshalBinary`). After cancellation, conflict or a
+  process restart, `ResumePrefixSnapshot` continues from the last committed
+  entry without re-delivering or skipping committed items. Entries are visited
+  in a deterministic `(segment, slot, hash16, key)` order.
+
+```go
+snap := cache.NewPrefixSnapshot([]byte("tenant:42:"))
+defer snap.Close()
+var entry freecache.SnapshotEntry
+for {
+    ok, err := snap.Next(ctx, &entry)
+    if errors.Is(err, freecache.ErrSnapshotDone) {
+        break
+    }
+    if errors.Is(err, freecache.ErrSnapshotConflict) {
+        // Persist snap.Checkpoint() and resume later against the current state.
+        break
+    }
+    if err != nil { // ctx canceled, etc.
+        break
+    }
+    // entry.Key / entry.Value are valid only until the next call to Next.
+    _ = entry
+}
+```
 
 ## Performance
 
